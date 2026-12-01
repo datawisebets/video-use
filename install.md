@@ -5,6 +5,8 @@ description: Install video-use into the current agent (Claude Code, Codex, Herme
 
 # video-use install
 
+> **Local fork note:** this install uses local mlx-whisper instead of ElevenLabs Scribe. Skip step 5. No API key is needed.
+
 Use this file only for first-time install or reconnect. For daily editing, read `SKILL.md`. Always read `helpers/` — that's where the scripts live.
 
 ## What you're doing

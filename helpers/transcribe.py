@@ -1,16 +1,26 @@
-"""Transcribe a video with ElevenLabs Scribe.
+"""Transcribe a video locally with Whisper on Apple Silicon (mlx-whisper).
 
-Extracts mono 16kHz audio via ffmpeg, uploads to Scribe with verbatim +
-diarize + audio events + word-level timestamps, writes the full response
-to <edit_dir>/transcripts/<video_stem>.json.
+Extracts mono 16kHz audio via ffmpeg, runs Whisper with word-level
+timestamps, and writes a Scribe-shaped transcript to
+<edit_dir>/transcripts/<video_stem>.json:
 
-Cached: if the output file already exists, the upload is skipped.
+    {"language_code": "en", "text": "...", "words": [
+        {"text": "Hello", "start": 0.12, "end": 0.40, "type": "word", "speaker_id": "speaker_0"},
+        {"text": " ", "start": 0.40, "end": 0.55, "type": "spacing", "speaker_id": "speaker_0"},
+        ...]}
+
+Every other helper reads this shape. Whisper does not diarize, so every word
+gets speaker_0. An initial prompt full of fillers nudges Whisper to keep
+"um" and "uh" verbatim instead of dropping them.
+
+Cached: if the output file already exists, transcription is skipped.
+The model downloads to the Hugging Face cache on first use.
 
 Usage:
     python helpers/transcribe.py <video_path>
     python helpers/transcribe.py <video_path> --edit-dir /custom/edit
     python helpers/transcribe.py <video_path> --language en
-    python helpers/transcribe.py <video_path> --num-speakers 2
+    python helpers/transcribe.py <video_path> --model mlx-community/whisper-large-v3-mlx
 """
 
 from __future__ import annotations
@@ -19,7 +29,6 @@ import argparse
 import array
 import json
 import math
-import os
 import subprocess
 import sys
 import tempfile
@@ -27,26 +36,13 @@ import time
 import wave
 from pathlib import Path
 
-import requests
+import mlx_whisper
 
 
-SCRIBE_URL = "https://api.elevenlabs.io/v1/speech-to-text"
+DEFAULT_MODEL = "mlx-community/whisper-large-v3-turbo"
 
-
-def load_api_key() -> str:
-    for candidate in [Path(__file__).resolve().parent.parent / ".env", Path(".env")]:
-        if candidate.exists():
-            for line in candidate.read_text().splitlines():
-                line = line.strip()
-                if not line or line.startswith("#") or "=" not in line:
-                    continue
-                k, v = line.split("=", 1)
-                if k.strip() == "ELEVENLABS_API_KEY":
-                    return v.strip().strip('"').strip("'")
-    v = os.environ.get("ELEVENLABS_API_KEY", "")
-    if not v:
-        sys.exit("ELEVENLABS_API_KEY not found in .env or environment")
-    return v
+# Whisper drops disfluencies unless its context already contains them.
+FILLER_PROMPT = "Umm, so, uh, I was like, hmm... you know, I mean, er, okay."
 
 
 def count_audio_tracks(video_path: Path) -> int:
@@ -81,36 +77,38 @@ def extract_audio(video_path: Path, dest: Path, audio_track: int = 0) -> None:
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def call_scribe(
-    audio_path: Path,
-    api_key: str,
-    language: str | None = None,
-    num_speakers: int | None = None,
-) -> dict:
-    data: dict[str, str] = {
-        "model_id": "scribe_v1",
-        "diarize": "true",
-        "tag_audio_events": "true",
-        "timestamps_granularity": "word",
+def run_whisper(audio_path: Path, model: str, language: str | None = None) -> dict:
+    return mlx_whisper.transcribe(
+        str(audio_path),
+        path_or_hf_repo=model,
+        word_timestamps=True,
+        language=language,
+        initial_prompt=FILLER_PROMPT,
+        condition_on_previous_text=False,
+        hallucination_silence_threshold=2.0,
+    )
+
+
+def to_scribe_shape(result: dict) -> dict:
+    """Flatten Whisper segments into Scribe's word list, with spacing entries for gaps."""
+    words: list[dict] = []
+    for seg in result.get("segments", []):
+        for w in seg.get("words", []):
+            text = w["word"].strip()
+            if not text:
+                continue
+            start, end = round(float(w["start"]), 3), round(float(w["end"]), 3)
+            if words and start > words[-1]["end"]:
+                words.append({"text": " ", "start": words[-1]["end"], "end": start,
+                              "type": "spacing", "speaker_id": "speaker_0"})
+            words.append({"text": text, "start": start, "end": end,
+                          "type": "word", "speaker_id": "speaker_0"})
+    return {
+        "language_code": result.get("language"),
+        "text": (result.get("text") or "").strip(),
+        "words": words,
+        "source": "mlx-whisper",
     }
-    if language:
-        data["language_code"] = language
-    if num_speakers:
-        data["num_speakers"] = str(num_speakers)
-
-    with open(audio_path, "rb") as f:
-        resp = requests.post(
-            SCRIBE_URL,
-            headers={"xi-api-key": api_key},
-            files={"file": (audio_path.name, f, "audio/wav")},
-            data=data,
-            timeout=1800,
-        )
-
-    if resp.status_code != 200:
-        raise RuntimeError(f"Scribe returned {resp.status_code}: {resp.text[:500]}")
-
-    return resp.json()
 
 
 def transcript_path(edit_dir: Path, video: Path, audio_track: int = 0) -> Path:
@@ -128,9 +126,8 @@ def transcript_path(edit_dir: Path, video: Path, audio_track: int = 0) -> Path:
 def transcribe_one(
     video: Path,
     edit_dir: Path,
-    api_key: str,
+    model: str = DEFAULT_MODEL,
     language: str | None = None,
-    num_speakers: int | None = None,
     verbose: bool = True,
     audio_track: int = 0,
 ) -> Path:
@@ -160,22 +157,20 @@ def transcribe_one(
         audio = Path(tmp) / f"{video.stem}.wav"
         extract_audio(video, audio, audio_track)
 
-        # Uploading silence costs the same as uploading speech and returns
-        # nothing, so catch the wrong-track case before paying for it.
+        # Whisper hallucinates text on silence, so catch the wrong-track case first.
         peak = peak_dbfs(audio)
         if peak < -60.0:
             raise RuntimeError(
                 f"track {audio_track + 1} of {video.name} is silent "
-                f"(peak {peak:.1f} dBFS) - not uploading. "
+                f"(peak {peak:.1f} dBFS) - not transcribing. "
                 + (f"The file has {n_tracks} audio tracks; try --audio-track "
                    + " or ".join(str(i) for i in range(n_tracks) if i != audio_track) + "."
                    if n_tracks > 1 else "Check the source audio.")
             )
 
-        size_mb = audio.stat().st_size / (1024 * 1024)
         if verbose:
-            print(f"  uploading {video.stem}.wav ({size_mb:.1f} MB)", flush=True)
-        payload = call_scribe(audio, api_key, language, num_speakers)
+            print(f"  transcribing {video.stem}.wav with {model}", flush=True)
+        payload = to_scribe_shape(run_whisper(audio, model, language))
 
     out_path.write_text(json.dumps(payload, indent=2))
     dt = time.time() - t0
@@ -190,7 +185,7 @@ def transcribe_one(
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Transcribe a video with ElevenLabs Scribe")
+    ap = argparse.ArgumentParser(description="Transcribe a video locally with mlx-whisper")
     ap.add_argument("video", type=Path, help="Path to video file")
     ap.add_argument(
         "--edit-dir",
@@ -205,10 +200,10 @@ def main() -> None:
         help="Optional ISO language code (e.g., 'en'). Omit to auto-detect.",
     )
     ap.add_argument(
-        "--num-speakers",
-        type=int,
-        default=None,
-        help="Optional number of speakers when known. Improves diarization accuracy.",
+        "--model",
+        type=str,
+        default=DEFAULT_MODEL,
+        help=f"mlx-whisper Hugging Face repo (default: {DEFAULT_MODEL}).",
     )
     ap.add_argument(
         "--audio-track",
@@ -225,14 +220,11 @@ def main() -> None:
         sys.exit(f"video not found: {video}")
 
     edit_dir = (args.edit_dir or (video.parent / "edit")).resolve()
-    api_key = load_api_key()
-
     transcribe_one(
         video=video,
         edit_dir=edit_dir,
-        api_key=api_key,
+        model=args.model,
         language=args.language,
-        num_speakers=args.num_speakers,
         audio_track=args.audio_track,
     )
 
