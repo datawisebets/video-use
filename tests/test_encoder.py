@@ -34,6 +34,28 @@ def policy(platform: str, available: bool, env: str | None, module=encoder):
     )
 
 
+class LevelTests(unittest.TestCase):
+    """VideoToolbox's own level choice is too low at 60 fps (4.1 for 1080p60, 5.1 for 2160p60)."""
+
+    def test_levels_fit_frame_rate_and_size(self):
+        cases = [
+            ((3840, 2160, "60/1", 80), "5.2"), ((3840, 2160, "30/1", 50), "5.1"),
+            ((1920, 1080, "60/1", 30), "4.2"), ((1920, 1080, "30/1", 20), "4.0"),
+            ((1280, 720, "30/1", 10), "3.1"), ((1920, 1080, "30000/1001", 20), "4.0"),
+        ]
+        for (w, h, fps, mbps), want in cases:
+            with self.subTest(w=w, h=h, fps=fps):
+                self.assertEqual(encoder.h264_level(w, h, fps, mbps), want)
+
+    def test_bitrate_raises_the_level(self):
+        self.assertEqual(encoder.h264_level(1920, 1080, "30/1", 40), "4.1")
+
+    def test_2160p60_hardware_args_name_level_5_2(self):
+        with patch.object(encoder, "use_hardware", return_value=True):
+            args = encoder.video_codec_args([], width=3840, height=2160, fps="60/1")
+        self.assertEqual(args[args.index("-level") + 1], "5.2")
+
+
 class PolicyTests(unittest.TestCase):
     def _args(self, platform, available, env, **kw):
         a, b, c = policy(platform, available, env)
@@ -46,7 +68,7 @@ class PolicyTests(unittest.TestCase):
     def test_macos_with_videotoolbox_uses_hardware(self):
         self.assertEqual(
             self._args("darwin", True, None),
-            ["-c:v", "h264_videotoolbox", "-b:v", "20M", "-profile:v", "high", "-allow_sw", "0"],
+            ["-c:v", "h264_videotoolbox", "-b:v", "20M", "-profile:v", "high", "-level", "4.0", "-allow_sw", "0"],
         )
 
     def test_auto_is_the_default(self):
@@ -161,8 +183,8 @@ class ExtractSegmentCommandTests(unittest.TestCase):
         cmd = self._cmd("darwin", True)
         i = cmd.index("-c:v")
         self.assertEqual(
-            cmd[i:i + 10],
-            ["-c:v", "h264_videotoolbox", "-b:v", "20M", "-profile:v", "high",
+            cmd[i:i + 12],
+            ["-c:v", "h264_videotoolbox", "-b:v", "20M", "-profile:v", "high", "-level", "4.0",
              "-allow_sw", "0", "-pix_fmt", "yuv420p"],
         )
         self.assertIn("+faststart", cmd)

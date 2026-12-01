@@ -85,6 +85,26 @@ def bitrate(width: int, height: int, fps: str | float, tier: str = "final") -> s
     return f"{max(1, round(mbps * TIER_SCALE[tier]))}M"
 
 
+# H.264 High-profile levels: (name, max macroblocks/s, max macroblocks per frame, max bitrate in Mbps).
+# VideoToolbox picks its own level when none is given, and picks too low for 60 fps: 4.1 for 1080p60 (needs 4.2)
+# and 5.1 for 2160p60 (needs 5.2), so its streams break their own level limits. Always name the level.
+H264_LEVELS = [
+    ("3.1", 108_000, 3_600, 17.5), ("3.2", 216_000, 5_120, 25), ("4.0", 245_760, 8_192, 25),
+    ("4.1", 245_760, 8_192, 62.5), ("4.2", 522_240, 8_704, 62.5), ("5.0", 589_824, 22_080, 168.75),
+    ("5.1", 983_040, 36_864, 300), ("5.2", 2_073_600, 36_864, 300),
+]
+
+
+def h264_level(width: int, height: int, fps: str | float, mbps: float) -> str:
+    """Lowest H.264 High level that fits the frame size, macroblock rate and bitrate, e.g. '5.2' for 2160p60."""
+    frame_mbs = -(-width // 16) * -(-height // 16)
+    rate = frame_mbs * float(Fraction(str(fps)))
+    for name, max_rate, max_frame, max_mbps in H264_LEVELS:
+        if frame_mbs <= max_frame and rate <= max_rate and mbps <= max_mbps:
+            return name
+    return H264_LEVELS[-1][0]
+
+
 def video_codec_args(
     sw_args: list[str],
     *,
@@ -102,10 +122,12 @@ def video_codec_args(
     """
     if tier == "draft" or not use_hardware():
         return list(sw_args)
+    rate = bitrate(width, height, fps, tier)
     return [
         "-c:v", HW_ENCODER,
-        "-b:v", bitrate(width, height, fps, tier),
+        "-b:v", rate,
         "-profile:v", "high",
+        "-level", h264_level(width, height, fps, float(rate.rstrip("M"))),
         "-allow_sw", "0",
     ]
 
