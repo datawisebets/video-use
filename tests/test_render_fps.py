@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,6 +12,8 @@ from unittest.mock import patch
 
 
 MODULE_PATH = Path(__file__).parents[1] / "helpers" / "render.py"
+# render.py imports its sibling helpers (grade, encoder) by bare name.
+sys.path.insert(0, str(MODULE_PATH.parent))
 SPEC = importlib.util.spec_from_file_location("video_use_render", MODULE_PATH)
 assert SPEC and SPEC.loader
 render = importlib.util.module_from_spec(SPEC)

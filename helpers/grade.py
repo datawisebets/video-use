@@ -29,10 +29,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+from encoder import video_codec_args_for  # same directory
 
 
 PRESETS: dict[str, str] = {
@@ -282,7 +285,9 @@ def apply_grade(input_path: Path, output_path: Path, filter_string: str) -> None
         cmd = [
             "ffmpeg", "-y", "-i", str(input_path),
             "-vf", filter_string,
-            "-c:v", "libx264", "-preset", "fast", "-crf", "18",
+            *video_codec_args_for(
+                input_path, ["-c:v", "libx264", "-preset", "fast", "-crf", "18"]
+            ),
             "-pix_fmt", "yuv420p",
             "-c:a", "copy",
             "-movflags", "+faststart",
@@ -325,7 +330,15 @@ def main() -> None:
         action="store_true",
         help="List available presets and exit.",
     )
+    ap.add_argument(
+        "--sw",
+        action="store_true",
+        help="Force libx264 even where h264_videotoolbox is available. "
+             "Same as VIDEO_ENCODER=sw.",
+    )
     args = ap.parse_args()
+    if args.sw:
+        os.environ["VIDEO_ENCODER"] = "sw"
 
     if args.list_presets:
         for name, f in PRESETS.items():

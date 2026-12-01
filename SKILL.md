@@ -24,8 +24,8 @@ These are the things where deviation produces silent failures or broken output. 
 3. **30ms audio fades at every segment boundary** (`afade=t=in:st=0:d=0.03,afade=t=out:st={dur-0.03}:d=0.03`). Otherwise audible pops at every cut.
 4. **Overlays use `setpts=PTS-STARTPTS+T/TB`** to shift the overlay's frame 0 to its window start. Otherwise you see the middle of the animation during the overlay window.
 5. **Master SRT uses output-timeline offsets**: `output_time = word.start - segment_start + segment_offset`. Otherwise captions misalign after segment concat.
-6. **Never cut inside a word.** Snap every cut edge to a word boundary from the Scribe transcript.
-7. **Pad every cut edge.** Working window: 30–200ms. Scribe timestamps drift 50–100ms — padding absorbs the drift. Tighter for fast-paced, looser for cinematic.
+6. **Never cut inside a word.** Snap every cut edge to a word boundary from the transcript.
+7. **Pad every cut edge.** Working window: 30–200ms. Whisper word timestamps drift 50–150ms — padding absorbs the drift. Check tight cuts with `timeline_view`. Tighter for fast-paced, looser for cinematic.
 8. **Word-level verbatim ASR only.** Never SRT/phrase mode (loses sub-second gap data). Never normalized fillers (loses editorial signal).
 9. **Cache transcripts per source.** Never re-transcribe unless the source file itself changed.
 10. **Parallel sub-agents for multiple animations.** Never sequential. Spawn N at once via the `Agent` tool; total wall time ≈ slowest one.
@@ -45,7 +45,7 @@ The skill lives in `video-use/`. User footage lives wherever they put it. All se
     ├── project.md               ← memory; appended every session
     ├── takes_packed.md          ← phrase-level transcripts, the LLM's primary reading view
     ├── edl.json                 ← cut decisions
-    ├── transcripts/<name>.json  ← cached raw Scribe JSON
+    ├── transcripts/<name>.json  ← cached Scribe-shaped JSON from local Whisper
     ├── animations/slot_<id>/    ← per-animation source + render + reasoning
     ├── clips_graded/            ← per-segment extracts with grade + fades
     ├── master.srt               ← output-timeline subtitles
@@ -59,7 +59,7 @@ The skill lives in `video-use/`. User footage lives wherever they put it. All se
 
 First-time install lives in `install.md` (clone, deps, ffmpeg, skill registration, API key). Don't re-run it every session; on cold start just verify:
 
-- `ELEVENLABS_API_KEY` resolves — either in the environment or in `.env` at the video-use repo root. If missing, ask the user to paste one and write it to `.env` (never to the user's `<videos_dir>`).
+- Transcription is local: `mlx-whisper` (Apple Silicon) with `mlx-community/whisper-large-v3-turbo`. No API key. Run helpers with `uv run --project <video-use dir> python <helper>` so they use the repo's venv. The model downloads to the Hugging Face cache on first use.
 - `ffmpeg` + `ffprobe` on PATH.
 - Python deps installed (`uv sync` or `pip install -e .` inside the repo).
 - Node.js + npm available if the session needs HyperFrames or Remotion slots. HyperFrames currently requires Node.js 22+.
@@ -71,8 +71,8 @@ Helpers (`helpers/transcribe.py`, `helpers/render.py`, etc.) live alongside this
 
 ## Helpers
 
-- **`transcribe.py <video>`** — single-file Scribe call. `--num-speakers N` optional. Cached.
-- **`transcribe_batch.py <videos_dir>`** — 4-worker parallel transcription. Use for multi-take.
+- **`transcribe.py <video>`** — local Whisper transcription with word timestamps. `--language`, `--model`, `--audio-track` optional. Cached. No diarization: every word is `speaker_0`, so tell speakers apart from content and visuals.
+- **`transcribe_batch.py <videos_dir>`** — transcribes every video in the directory, one at a time by default (`--workers N`). Use for multi-take.
 - **`pack_transcripts.py --edit-dir <dir>`** — `transcripts/*.json` → `takes_packed.md` (phrase-level, break on silence ≥ 0.5s).
 - **`timeline_view.py <video> <start> <end>`** — filmstrip + waveform PNG. On-demand visual drill-down. **Not a scan tool** — use it at decision points, not constantly.
 - **`render.py <edl.json> -o <out>`** — per-segment extract → concat → overlays (PTS-shifted) → subtitles LAST. `--preview` for 720p fast. `--build-subtitles` to generate master.srt inline.
@@ -108,7 +108,7 @@ For animations, create `<edit>/animations/slot_<id>/` with `Bash` and spawn a su
 - **Audio-first.** Candidate cuts from word boundaries and silence gaps.
 - **Preserve peaks.** Laughs, punchlines, emphasis beats. Extend past punchlines to include reactions — the laugh IS the beat.
 - **Speaker handoffs** benefit from air between utterances. Common values: 400–600ms. Less for fast-paced, more for cinematic. Taste call.
-- **Audio events as signals.** `(laughs)`, `(sighs)`, `(applause)` mark beats. Extend past them.
+- **Audio events as signals.** Local Whisper does not tag `(laughs)` or `(applause)`. Find those beats as unexplained gaps or energy in the `timeline_view` waveform, and extend past them.
 - **Silence gaps are cut candidates.** Silences ≥400ms are usually the cleanest. 150–400ms phrase boundaries are usable with a visual check. <150ms is unsafe (mid-phrase).
 - **Example cut padding** (the launch video shipped with this): 50ms before the first kept word, 80ms after the last. Tighter for montage energy, looser for documentary. Stay in the 30–200ms working window (Hard Rule 7).
 - **Never reason audio and video independently.** Every cut must work on both tracks.
@@ -283,6 +283,10 @@ Sound is where generated videos sound cheap. Worked rules from launch edits:
 
 Match the source unless the user asked for something specific. Common targets: `1920×1080@24` cinematic, `1920×1080@30` screen content, `1080×1920@30` vertical social, `3840×2160@24` 4K cinema, `1080×1080@30` square. `render.py` defaults the scale to 1080p from any source; pass `--filter` or edit the extract command for other targets. Worth asking the user which delivery format matters.
 
+**Encoding.** `helpers/encoder.py` picks the video encoder for every final and preview encode in `render.py` and `grade.py`. On macOS, when `ffmpeg -hide_banner -encoders` lists `h264_videotoolbox`, those encodes run on Apple's hardware Media Engine with `-c:v h264_videotoolbox -b:v <ladder> -profile:v high -allow_sw 0`. VideoToolbox takes no CRF, so the bitrate comes from a ladder keyed on output size and frame rate: 2160p60 80M, 2160p30 50M, 1440p60 40M, 1080p60 30M, 1080p30 20M, 720p 10M. A 1080×1920 vertical uses the 1080 row. Preview encodes use half the ladder bitrate. Draft encodes stay on libx264 ultrafast, which beat VideoToolbox on a 720p draft. Linux, Windows and any ffmpeg without VideoToolbox keep the libx264 CRF settings unchanged. `VIDEO_ENCODER=hw|sw|auto` overrides the choice (default `auto`; `hw` fails when VideoToolbox is missing), and `--sw` on `render.py` or `grade.py` is the same as `VIDEO_ENCODER=sw`. Stream copies, the concat, loudnorm (`-c:v copy`), stills and audio do not change. Every segment of one render gets the same encoder and parameters, so the `-c copy` concat stays valid.
+
+For a YouTube 4K60 upload, YouTube recommends about 53 to 68 Mbps for SDR H.264. An 80M hardware H.264 encode is enough, and YouTube re-encodes every upload anyway. When a Remotion or HyperFrames render is the delivery video on macOS, render it with `hardwareAcceleration: 'required'`, an explicit `videoBitrate` from the ladder and `colorSpace: 'bt709'` (Remotion CLI: `--hardware-acceleration=required --video-bitrate=80M --color-space=bt709`), and use HyperFrames' matching settings. Then delivery is a stream-copy audio mux (`-c:v copy`) and no second full encode. Browser renders are bound by frame capture. Hardware encoding saves the encode share of the render and the second full encode. It does not shorten capture time.
+
 ## EDL format
 
 ```json
@@ -328,7 +332,7 @@ Things that consistently fail regardless of style:
 - **Hierarchical pre-computed codec formats** with USABILITY / tone tags / shot layers. Over-engineering. Derive from the transcript at decision time.
 - **Hand-tuned moment-scoring functions.** The LLM picks better than any heuristic you'll write.
 - **Whisper SRT / phrase-level output.** Loses sub-second gap data. Always word-level verbatim.
-- **Running Whisper locally on CPU.** Slow and it normalizes fillers. Use hosted Scribe.
+- **Running Whisper on CPU.** Slow. `transcribe.py` runs it on the Apple Silicon GPU via mlx-whisper, with a filler-laden initial prompt so "um"/"uh" survive.
 - **Burning subtitles into base before compositing overlays.** Overlays hide them. (Hard Rule 1.)
 - **Single-pass filtergraph when you have overlays.** Double re-encodes. Use per-segment extract → concat.
 - **Linear animation easing.** Looks robotic. Always cubic.

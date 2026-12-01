@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -37,6 +38,8 @@ except Exception:
 
     def auto_grade_for_clip(video, start=0.0, duration=None, verbose=False):  # type: ignore
         return "eq=contrast=1.03:saturation=0.98", {}
+
+from encoder import video_codec_args, video_codec_args_for  # same directory
 
 
 # -------- Subtitle style (bold-overlay, proven at 1920×1080 and 1080×1920) --
@@ -260,10 +263,12 @@ def extract_segment(
     `-ss` before `-i` for fast accurate seeking. Scale to 1080p from 4K.
     Portrait sources (height > width) are scaled by height to preserve orientation.
 
-    Quality ladder:
-      - final (default): 1080p libx264 fast CRF 20
-      - preview:         1080p libx264 medium CRF 22 (evaluable for QC)
-      - draft:           720p libx264 ultrafast CRF 28 (cut-point check only)
+    Quality ladder (libx264 off macOS; h264_videotoolbox on macOS, see encoder.py):
+      - final (default): 1080p libx264 fast CRF 20       | VideoToolbox ladder bitrate
+      - preview:         1080p libx264 medium CRF 22     | half the ladder bitrate
+      - draft:           720p libx264 ultrafast CRF 28   | same (ultrafast beats VideoToolbox here)
+    Every segment of one render gets the same encoder and params, so the
+    `-c copy` concat stays valid.
     """
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -286,17 +291,25 @@ def extract_segment(
     af = f"afade=t=in:st=0:d=0.03,afade=t=out:st={fade_out_start:.3f}:d=0.03"
 
     if draft:
-        preset, crf = "ultrafast", "28"
+        preset, crf, tier = "ultrafast", "28", "draft"
     elif preview:
-        preset, crf = "medium", "22"
+        preset, crf, tier = "medium", "22", "preview"
     else:
-        preset, crf = "fast", "20"
+        preset, crf, tier = "fast", "20", "final"
 
     # Frame rate: use the rate the caller resolved once for the whole render
     # (every segment must share it — concat -c copy in Rule 2 requires a uniform
     # frame rate). When called standalone with no rate, preserve this source's
     # own rate; fall back to 24 only if it can't be probed.
     out_rate = rate if rate is not None else (probe_source_fps(source) or "24")
+
+    long_side = 1280 if draft else 1920
+    short_side = 720 if draft else 1080
+    width, height = (short_side, long_side) if portrait else (long_side, short_side)
+    vcodec = video_codec_args(
+        ["-c:v", "libx264", "-preset", preset, "-crf", crf],
+        width=width, height=height, fps=out_rate, tier=tier,
+    )
 
     cmd = [
         "ffmpeg", "-y",
@@ -305,7 +318,7 @@ def extract_segment(
         "-t", f"{duration:.3f}",
         "-vf", vf,
         "-af", af,
-        "-c:v", "libx264", "-preset", preset, "-crf", crf,
+        *vcodec,
         "-pix_fmt", "yuv420p", "-r", out_rate,
         "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
         "-movflags", "+faststart",
@@ -636,6 +649,7 @@ def build_final_composite(
     subtitles_path: Path | None,
     out_path: Path,
     edit_dir: Path,
+    tier: str = "final",
 ) -> None:
     """Final pass: base → overlays (PTS-shifted) → subtitles LAST → out.
 
@@ -695,7 +709,9 @@ def build_final_composite(
         "-filter_complex", filter_complex,
         "-map", out_label,
         "-map", "0:a",
-        "-c:v", "libx264", "-preset", "fast", "-crf", "18",
+        *video_codec_args_for(
+            base_path, ["-c:v", "libx264", "-preset", "fast", "-crf", "18"], tier=tier
+        ),
         "-pix_fmt", "yuv420p",
         "-c:a", "copy",
         "-movflags", "+faststart",
@@ -716,12 +732,19 @@ def main() -> None:
     ap.add_argument(
         "--preview",
         action="store_true",
-        help="Preview mode: 1080p, medium, CRF 22 — evaluable for QC, faster than final.",
+        help="Preview mode: 1080p, medium, CRF 22 (VideoToolbox at half the final "
+             "bitrate on macOS) — evaluable for QC, faster than final.",
     )
     ap.add_argument(
         "--draft",
         action="store_true",
         help="Draft mode: 720p, ultrafast, CRF 28 — cut-point verification only.",
+    )
+    ap.add_argument(
+        "--sw",
+        action="store_true",
+        help="Force libx264 even where h264_videotoolbox is available. "
+             "Same as VIDEO_ENCODER=sw.",
     )
     ap.add_argument(
         "--build-subtitles",
@@ -747,6 +770,8 @@ def main() -> None:
              "--fps 30000/1001 to force.",
     )
     args = ap.parse_args()
+    if args.sw:
+        os.environ["VIDEO_ENCODER"] = "sw"
 
     edl_path = args.edl.resolve()
     if not edl_path.exists():
@@ -782,13 +807,14 @@ def main() -> None:
 
     # 4. Composite (overlays + subtitles LAST) → intermediate (pre-loudnorm) path
     overlays = edl.get("overlays") or []
+    tier = "draft" if args.draft else ("preview" if args.preview else "final")
     if args.no_loudnorm:
         # Composite directly to final output
-        build_final_composite(base_path, overlays, subs_path, out_path, edit_dir)
+        build_final_composite(base_path, overlays, subs_path, out_path, edit_dir, tier)
     else:
         # Composite to a temp file, then run loudnorm → final output
         tmp_composite = out_path.with_suffix(".prenorm.mp4")
-        build_final_composite(base_path, overlays, subs_path, tmp_composite, edit_dir)
+        build_final_composite(base_path, overlays, subs_path, tmp_composite, edit_dir, tier)
         print("loudness normalization → social-ready (-14 LUFS / -1 dBTP / LRA 11)")
         apply_loudnorm_two_pass(tmp_composite, out_path, preview=args.draft)
         tmp_composite.unlink(missing_ok=True)
